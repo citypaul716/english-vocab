@@ -878,6 +878,123 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
     try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
   }
 
+  function mergeCounters(left, right) {
+  const result = { ...left };
+  for (const [key, value] of Object.entries(right || {})) {
+    result[key] = Math.max(Number(result[key]) || 0, Number(value) || 0);
+  }
+  return result;
+}
+
+function isCardNewer(a, b) {
+  const ua = Number(a && a.updatedAt) || 0;
+  const ub = Number(b && b.updatedAt) || 0;
+  if (ua !== ub) return ua > ub;
+
+  const la = String((a && (a.lastReviewed || a.lastReview)) || '');
+  const lb = String((b && (b.lastReviewed || b.lastReview)) || '');
+  if (la !== lb) return la > lb;
+
+  const ca = (Number(a && a.reps) || 0) + (Number(a && a.lapses) || 0);
+  const cb = (Number(b && b.reps) || 0) + (Number(b && b.lapses) || 0);
+  return ca > cb;
+}
+
+function mergeProgress(remote, local) {
+  const r = remote && typeof remote === 'object' ? remote : {};
+  const l = local && typeof local === 'object' ? local : {};
+
+  // A reset starts a new generation for reviews, but keeps personal vocabulary.
+  const resetId = [r.resetId || '', l.resetId || ''].sort().pop();
+  const reviewFields = state => (state.resetId || '') === resetId ? state : {};
+  const rr = reviewFields(r);
+  const lr = reviewFields(l);
+
+  // 1. 按词合并卡片进度
+  const cards = { ...(rr.cards || {}) };
+  for (const [id, lc] of Object.entries(lr.cards || {})) {
+    if (!lc || typeof lc !== 'object') continue;
+    const rc = cards[id];
+    if (!rc || isCardNewer(lc, rc)) {
+      cards[id] = lc;
+    }
+  }
+
+  // Keep a shared legacy baseline and merge each device's counters by maximum.
+  const dailyBase = mergeCounters(rr.dailyBase || rr.daily, lr.dailyBase || lr.daily);
+  const dailyByDevice = { ...(rr.dailyByDevice || {}) };
+  for (const [device, counts] of Object.entries(lr.dailyByDevice || {})) {
+    dailyByDevice[device] = mergeCounters(dailyByDevice[device], counts);
+  }
+  const daily = { ...dailyBase };
+  for (const counts of Object.values(dailyByDevice)) {
+    for (const [day, count] of Object.entries(counts)) {
+      daily[day] = (daily[day] || 0) + count;
+    }
+  }
+
+  const days = Object.keys(daily).filter(day => daily[day] > 0).sort();
+  const lastDate = days.at(-1) || '';
+  let count = lastDate ? 1 : 0;
+  for (let i = days.length - 1; i > 0; i--) {
+    if (Date.parse(days[i]) - Date.parse(days[i - 1]) !== 86400000) break;
+    count++;
+  }
+  const streak = { count, lastDate };
+
+  // 4. 合并已删除手动词时间戳
+  const deletedCustomIds = { ...(r.deletedCustomIds || {}) };
+  for (const [id, ts] of Object.entries(l.deletedCustomIds || {})) {
+    deletedCustomIds[id] = Math.max(Number(deletedCustomIds[id]) || 0, Number(ts) || 0);
+  }
+
+  // 5. 按 id 合并手动词列表并过滤已删除条目
+  const customMap = new Map();
+  const ingestCustomList = (arr) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (!item || !item.id) continue;
+      const prev = customMap.get(item.id);
+      if (!prev) {
+        customMap.set(item.id, item);
+      } else {
+        const prevTs = Number(prev.updatedAt) || 0;
+        const curTs = Number(item.updatedAt) || 0;
+        const prevSeen = String(prev.last_seen || '');
+        const curSeen = String(item.last_seen || '');
+        if (curTs > prevTs || (curTs === prevTs && curSeen > prevSeen)) {
+          customMap.set(item.id, item);
+        }
+      }
+    }
+  };
+  ingestCustomList(r.customWords);
+  ingestCustomList(l.customWords);
+
+  const customWords = [];
+  for (const [id, item] of customMap.entries()) {
+    const delTs = Number(deletedCustomIds[id]) || 0;
+    const itemTs = Number(item.updatedAt) || 0;
+    if (delTs > 0 && delTs >= itemTs) continue;
+    customWords.push(item);
+  }
+
+  return {
+    syncVersion: 2,
+    resetId,
+    cards,
+    dailyBase,
+    dailyByDevice,
+    daily,
+    streak,
+    customWords,
+    deletedCustomIds,
+    updatedAt: Math.max(Number(r.updatedAt) || 0, Number(l.updatedAt) || 0, Date.now()),
+  };
+}
+
+
+
   let srs = loadJson(STORAGE_KEY, {
     cards: {},
     daily: {},
@@ -891,6 +1008,15 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
   if (!srs.streak) srs.streak = { count: 0, lastDate: '' };
   if (!Array.isArray(srs.customWords)) srs.customWords = [];
   if (!srs.deletedCustomIds || typeof srs.deletedCustomIds !== 'object') srs.deletedCustomIds = {};
+
+  const deviceKey = STORAGE_KEY + ':device';
+  let syncDeviceId = loadJson(deviceKey, '');
+  if (!syncDeviceId) {
+    syncDeviceId = Array.from(crypto.getRandomValues(new Uint32Array(4)),
+      value => value.toString(16).padStart(8, '0')).join('');
+    saveJson(deviceKey, syncDeviceId);
+  }
+  srs = mergeProgress(null, srs);
 
   const DEFAULT_CLOUD_URL = 'https://danci-api.citypaul.top';
   let prefs = Object.assign({
@@ -964,6 +1090,7 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
   let cloudEnabled = false;
   let lastCloudSyncAt = 0;
   let syncInFlight = false;
+  let syncPending = false;
   let syncTimer = null;
 
   /* ---------- 主题与发音 ---------- */
@@ -1021,6 +1148,8 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
 
   function recordDailyReview() {
     const td = todayStr();
+    const counts = srs.dailyByDevice[syncDeviceId] ||= {};
+    counts[td] = (counts[td] || 0) + 1;
     srs.daily[td] = (srs.daily[td] || 0) + 1;
     if (srs.streak.lastDate !== td) {
       const yest = todayStr(-1);
@@ -1083,46 +1212,73 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
 
   function applyMergedState(remote) {
     if (!remote || typeof remote !== 'object') return;
-    srs = {
-      cards: remote.cards && typeof remote.cards === 'object' ? remote.cards : {},
-      daily: remote.daily && typeof remote.daily === 'object' ? remote.daily : {},
-      streak: remote.streak && typeof remote.streak === 'object' ? remote.streak : { count: 0, lastDate: '' },
-      customWords: Array.isArray(remote.customWords) ? remote.customWords : [],
-      deletedCustomIds: remote.deletedCustomIds && typeof remote.deletedCustomIds === 'object' ? remote.deletedCustomIds : {},
-      updatedAt: Number(remote.updatedAt) || Date.now()
-    };
+    srs = mergeProgress(remote, srs);
     saveJson(STORAGE_KEY, srs);
     syncMergedWords();
+    const activeId = state.queue[state.queueIndex];
+    const flipped = state.flipped;
+    const showHint = state.showHint;
     rebuildReviewQueue();
+    const activeIndex = state.queue.indexOf(activeId);
+    if (activeIndex >= 0) {
+      state.queueIndex = activeIndex;
+      state.flipped = flipped;
+      state.showHint = showHint;
+    }
     renderAll();
   }
 
-  async function pushNasOnly() {
-    if (!nasEnabled) return;
-    try {
-      const r = await fetch('./api.php?a=save', {
+  async function syncNasState() {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const response = await fetch('./api.php?a=load', { cache: 'no-store' });
+      const snapshot = await response.json();
+      if (!snapshot.ok || typeof snapshot.revision !== 'string') {
+        throw new Error('NAS 同步接口需要更新');
+      }
+      const merged = mergeProgress(snapshot.data, srs);
+      const saved = await fetch('./api.php?a=save-v2', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(srs)
+        body: JSON.stringify({ revision: snapshot.revision, data: merged })
       });
-      const j = await r.json();
-      if (!cloudEnabled) {
-        if (j && j.ok) setSyncUi('ok', '已同步');
-        else setSyncUi('', '待授权');
-      }
-    } catch (_) {
-      if (!cloudEnabled) setSyncUi('', '同步失败');
+      if (saved.status === 409) continue;
+      if (!saved.ok || !(await saved.json()).ok) throw new Error('NAS 保存失败');
+      applyMergedState(merged);
+      return;
     }
+    throw new Error('NAS 同步繁忙');
   }
 
   async function syncCloudNow(manual = false) {
     const cfg = getCloudCfg();
-    if (!cfg.url || !cfg.token) return false;
-    if (syncInFlight) return false;
+    const useCloud = Boolean(cfg.url && cfg.token);
+    if (!useCloud && !nasEnabled) return false;
+    if (syncInFlight) {
+      syncPending = true;
+      return false;
+    }
     syncInFlight = true;
+    syncPending = false;
+    if (!useCloud) {
+      try {
+        await syncNasState();
+        lastCloudSyncAt = Date.now();
+        setSyncUi('ok', 'NAS 已同步');
+        return true;
+      } catch (_) {
+        setSyncUi('', 'NAS 同步失败');
+        if (manual) showToast('NAS 同步失败，已保留本地进度');
+        return false;
+      } finally {
+        finishSync();
+      }
+    }
     setSyncUi('busy', '云同步中');
     try {
-      const r = await fetch(cfg.url + '/sync', {
+      if (nasEnabled) {
+        try { await syncNasState(); } catch (_) {}
+      }
+      const r = await fetch(cfg.url + '/sync-v2', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1141,8 +1297,10 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
         cloudEnabled = true;
         lastCloudSyncAt = Date.now();
         applyMergedState(j.data);
+        if (nasEnabled) {
+          try { await syncNasState(); } catch (_) {}
+        }
         setSyncUi('ok', '云同步');
-        if (nasEnabled) pushNasOnly();
         if (manual) showToast('云端进度已同步');
         return true;
       }
@@ -1154,62 +1312,43 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
       if (manual) showToast('云同步连接失败，已保留本地进度');
       return false;
     } finally {
-      syncInFlight = false;
+      finishSync();
     }
+  }
+
+  function finishSync() {
+    syncInFlight = false;
+    if (syncPending) scheduleNasSave();
   }
 
   async function initNasSync() {
     const cfg = getCloudCfg();
     if (location.protocol.startsWith('http')) {
       try {
-        const r = await fetch('./api.php?a=ping', { cache: 'no-store' });
-        const j = await r.json();
-        if (j && j.ok) {
-          nasEnabled = true;
-          if (!cfg.token) {
-            setSyncUi('ok', 'NAS');
-            const lr = await fetch('./api.php?a=load', { cache: 'no-store' });
-            const lj = await lr.json();
-            if (lj && lj.ok && lj.data && typeof lj.data === 'object') {
-              const remote = lj.data;
-              if ((remote.updatedAt || 0) > (srs.updatedAt || 0)) {
-                applyMergedState(remote);
-              } else if ((srs.updatedAt || 0) > (remote.updatedAt || 0)) {
-                pushNasOnly();
-              }
-            }
-          }
-        }
+        const response = await fetch('./api.php?a=ping', { cache: 'no-store' });
+        nasEnabled = Boolean((await response.json()).ok);
       } catch (_) {}
     }
-    if (cfg.token) {
-      await syncCloudNow(false);
-    } else if (!nasEnabled) {
+    if (cfg.token || nasEnabled) {
+      await syncCloudNow();
+    } else {
       setSyncUi('', location.protocol.startsWith('http') ? '本地' : '离线');
-    }
-  }
-
-  function pushAllSync() {
-    const cfg = getCloudCfg();
-    if (cfg.token) {
-      syncCloudNow(false);
-    } else if (nasEnabled) {
-      pushNasOnly();
     }
   }
 
   function scheduleNasSave() {
     const cfg = getCloudCfg();
     if (!cfg.token && !nasEnabled) return;
+    if (syncInFlight) syncPending = true;
     setSyncUi('busy', '同步中');
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(pushAllSync, 900);
+    syncTimer = setTimeout(syncCloudNow, 900);
   }
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       const cfg = getCloudCfg();
-      if (cfg.token && Date.now() - lastCloudSyncAt > 15000) {
+      if ((cfg.token || nasEnabled) && Date.now() - lastCloudSyncAt > 15000) {
         syncCloudNow(false);
       }
     }
@@ -2682,8 +2821,8 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
     if (!f) return;
     try {
       const parsed = JSON.parse(await f.text());
-      if (!parsed || typeof parsed.cards !== 'object') throw new Error('格式不对');
-      srs = parsed;
+      if (!parsed?.cards || typeof parsed.cards !== 'object' || Array.isArray(parsed.cards)) throw new Error('格式不对');
+      srs = mergeProgress(srs, parsed);
       if (!Array.isArray(srs.customWords)) srs.customWords = [];
       srs.updatedAt = Date.now();
       saveJson(STORAGE_KEY, srs);
@@ -2691,14 +2830,17 @@ window.__GAOKAO_DICT__ = [["a","/ə; eɪ/","art.","一（个、件……）"],["
       syncMergedWords();
       rebuildReviewQueue();
       renderAll();
-      alert('进度导入成功！');
+      alert('进度已导入并合并。');
     } catch (err) {
       alert('导入失败：' + err.message);
     }
   };
   document.getElementById('resetAllBtn').onclick = () => {
     if (!confirm('确定清空全部背诵进度吗？（保留手动添加的单词）')) return;
-    srs = { cards: {}, daily: {}, streak: { count: 0, lastDate: '' }, customWords: srs.customWords || [], updatedAt: Date.now() };
+    const previousReset = Number(srs.resetId.split(':')[0]) || 0;
+    const resetTime = Math.max(Date.now(), previousReset + 1);
+    const resetId = String(resetTime).padStart(16, '0') + ':' + syncDeviceId;
+    srs = mergeProgress(srs, { resetId });
     saveJson(STORAGE_KEY, srs);
     scheduleNasSave();
     rebuildReviewQueue();
